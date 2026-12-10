@@ -1,0 +1,12 @@
+{
+  "app_name": "DFSRustDesk",
+  "display_name": "DFS RustDesk",
+  "company_name": "Digital Forge Systems",
+  "file_description": "DFS RustDesk Remote Desktop",
+  "copyright": "Copyright © 2026 Digital Forge Systems. All rights reserved.",
+  "github_owner": "houseofbugs",
+  "github_repo": "dfs-rustdesk",
+  "package_id": "dfs-rustdesk",
+  "artifact_prefix": "dfs-rustdesk",
+  "default_auto_update": true
+}

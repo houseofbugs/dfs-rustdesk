@@ -1,0 +1,660 @@
+name: Build and Publish DFS RustDesk Release
+
+on:
+  workflow_call:
+    inputs:
+      upstream_tag:
+        description: "Upstream rustdesk/rustdesk release tag (blank = latest stable release)"
+        required: false
+        type: string
+        default: ""
+      force_rebuild:
+        description: "Rebuild and overwrite release even if this tag is already published"
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream rustdesk/rustdesk release tag (leave blank for latest stable)"
+        required: false
+        type: string
+        default: ""
+      force_rebuild:
+        description: "Rebuild even if this tag is already published"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dfs-rustdesk-release-${{ inputs.upstream_tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-release:
+    name: Resolve upstream release & validate keys
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      version: ${{ steps.resolve.outputs.version }}
+      rust_version: ${{ steps.toolchain.outputs.rust_version }}
+      bridge_rust_version: ${{ steps.toolchain.outputs.bridge_rust_version }}
+      flutter_version: ${{ steps.toolchain.outputs.flutter_version }}
+      bridge_flutter_version: ${{ steps.toolchain.outputs.bridge_flutter_version }}
+      llvm_version: ${{ steps.toolchain.outputs.llvm_version }}
+      vcpkg_commit_id: ${{ steps.toolchain.outputs.vcpkg_commit_id }}
+      cargo_expand_version: ${{ steps.toolchain.outputs.cargo_expand_version }}
+      flutter_rust_bridge_version: ${{ steps.toolchain.outputs.flutter_rust_bridge_version }}
+      topmost_commit: ${{ steps.toolchain.outputs.topmost_commit }}
+      engine_sha256: ${{ steps.toolchain.outputs.engine_sha256 }}
+      usbmmidd_sha256: ${{ steps.toolchain.outputs.usbmmidd_sha256 }}
+      printer_driver_sha256: ${{ steps.toolchain.outputs.printer_driver_sha256 }}
+      printer_adapter_sha256: ${{ steps.toolchain.outputs.printer_adapter_sha256 }}
+    steps:
+      - name: Checkout DFS builder repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Resolve target upstream tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG_NAME="$INPUT_TAG"
+          else
+            TAG_NAME="$(gh api repos/rustdesk/rustdesk/releases/latest --jq '.tag_name')"
+          fi
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "null" ]; then
+            echo "::error::Failed to resolve upstream release tag."
+            exit 1
+          fi
+          VERSION="${TAG_NAME#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG_NAME' is not a stable X.Y.Z release tag."
+            exit 1
+          fi
+          echo "Resolved upstream release: tag=$TAG_NAME version=$VERSION"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE_REBUILD" != "true" ] && gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists in $GITHUB_REPOSITORY; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate required secrets & Ed25519 update keypair
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+          DFS_UPDATE_ED25519_SEED: ${{ secrets.DFS_UPDATE_ED25519_SEED }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet cryptography
+          python3 - <<'PY'
+          import base64, json, os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric import ed25519
+
+          for name in ("RENDEZVOUS_SERVER", "RS_PUB_KEY", "DFS_UPDATE_ED25519_SEED"):
+              if not os.environ.get(name, "").strip():
+                  print(f"::error::Missing required GitHub Actions secret: {name}", file=sys.stderr)
+                  sys.exit(1)
+
+          seed = base64.b64decode(os.environ["DFS_UPDATE_ED25519_SEED"].strip(), validate=True)
+          if len(seed) != 32:
+              print("::error::DFS_UPDATE_ED25519_SEED must decode to 32 bytes", file=sys.stderr)
+              sys.exit(1)
+
+          priv = ed25519.Ed25519PrivateKey.from_private_bytes(seed)
+          derived_pub = priv.public_key().public_bytes(
+              encoding=serialization.Encoding.Raw,
+              format=serialization.PublicFormat.Raw,
+          )
+          pub_cfg = json.loads(Path("overlay/config/update-public-key.json").read_text(encoding="utf-8"))
+          expected_pub = bytes(pub_cfg["public_key_bytes"])
+          if derived_pub != expected_pub:
+              print("::error::DFS_UPDATE_ED25519_SEED does not match config/update-public-key.json!", file=sys.stderr)
+              sys.exit(1)
+          print(f"[ok] Validated Ed25519 keypair match (key_id={pub_cfg['key_id']})")
+          PY
+
+      - name: Checkout upstream workflow files (shallow)
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ steps.resolve.outputs.tag_name }}
+          path: upstream
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Extract pinned upstream toolchain versions
+        id: toolchain
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          python3 overlay/scripts/extract_upstream_toolchain.py \
+            --upstream-dir upstream \
+            --github-output "$GITHUB_OUTPUT"
+
+  generate-bridge:
+    name: Generate flutter-rust-bridge
+    needs: [resolve-release]
+    if: needs.resolve-release.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout DFS builder repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Checkout upstream RustDesk source
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.resolve-release.outputs.tag_name }}
+          path: upstream
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply DFS patches
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+        run: |
+          python3 overlay/scripts/apply_dfs_patches.py \
+            --upstream-dir upstream \
+            --overlay-dir overlay
+
+      - name: Install Linux prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ca-certificates clang cmake curl gcc git g++ \
+            libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.resolve-release.outputs.bridge_rust_version }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - name: Install Flutter for bridge generation
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ needs.resolve-release.outputs.bridge_flutter_version }}
+          cache: false
+
+      - name: Install flutter_rust_bridge_codegen & deps
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-expand --version "${{ needs.resolve-release.outputs.cargo_expand_version }}" --locked
+          cargo install flutter_rust_bridge_codegen --version "${{ needs.resolve-release.outputs.flutter_rust_bridge_version }}" --features "uuid" --locked
+          if [[ "${{ needs.resolve-release.outputs.bridge_flutter_version }}" == "3.22.3" ]]; then
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            if [ -f .github/patches/flutter_3.22_bridge_pubspec.lock.diff ]; then
+              git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+            fi
+          fi
+          pushd flutter
+          flutter pub get --enforce-lockfile
+          popd
+
+      - name: Run flutter_rust_bridge_codegen
+        working-directory: upstream
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-artifact
+          path: |
+            upstream/src/bridge_generated.rs
+            upstream/src/bridge_generated.io.rs
+            upstream/flutter/lib/generated_bridge.dart
+            upstream/flutter/lib/generated_bridge.freezed.dart
+            upstream/flutter/macos/Runner/bridge_generated.h
+            upstream/flutter/ios/Runner/bridge_generated.h
+
+  build-topmostwindow:
+    name: Build RustDeskTempTopMostWindow (x64)
+    needs: [resolve-release]
+    if: needs.resolve-release.outputs.should_build == 'true'
+    runs-on: windows-2022
+    steps:
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Checkout RustDeskTempTopMostWindow
+        run: |
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          cd RustDeskTempTopMostWindow
+          git checkout ${{ needs.resolve-release.outputs.topmost_commit }}
+
+      - name: Build WindowInjection.dll
+        run: |
+          msbuild RustDeskTempTopMostWindow\WindowInjection\WindowInjection.vcxproj `
+            -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+
+      - name: Upload WindowInjection.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: topmostwindow-artifacts-x64
+          path: RustDeskTempTopMostWindow/WindowInjection/x64/Release/WindowInjection.dll
+
+  build-windows-x64:
+    name: Build Windows x86_64 EXE & MSI
+    needs: [resolve-release, generate-bridge, build-topmostwindow]
+    if: needs.resolve-release.outputs.should_build == 'true'
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.resolve-release.outputs.version }}
+      TAG_NAME: ${{ needs.resolve-release.outputs.tag_name }}
+      FLUTTER_VERSION: ${{ needs.resolve-release.outputs.flutter_version }}
+      APP_NAME: DFSRustDesk
+      ARTIFACT_PREFIX: dfs-rustdesk
+    steps:
+      - name: Checkout DFS builder repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Checkout upstream RustDesk source
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.resolve-release.outputs.tag_name }}
+          path: upstream
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply DFS RustDesk patches & branding
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+        run: |
+          python3 overlay/scripts/apply_dfs_patches.py `
+            --upstream-dir upstream `
+            --overlay-dir overlay
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: upstream
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ needs.resolve-release.outputs.llvm_version }}
+
+      - name: Install Flutter
+        id: flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ needs.resolve-release.outputs.flutter_version }}
+          architecture: x64
+
+      - name: Replace engine with RustDesk custom Flutter engine
+        working-directory: upstream
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          $actual = (Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash
+          if ($actual -ine '${{ needs.resolve-release.outputs.engine_sha256 }}') {
+            throw "windows-x64-release.zip SHA-256 mismatch: got $actual"
+          }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          $engineDest = "${{ steps.flutter.outputs['CACHE-PATH'] }}\bin\cache\artifacts\engine\windows-x64-release"
+          Move-Item -Force windows-x64-release\* "$engineDest\"
+
+      - name: Patch Flutter SDK (3.24.5 dropdown filter)
+        working-directory: upstream
+        shell: bash
+        run: |
+          if [[ "${FLUTTER_VERSION}" == "3.24.5" && -f .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff ]]; then
+            FLUTTER_ROOT="$(dirname "$(dirname "$(which flutter)")")"
+            cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$FLUTTER_ROOT/"
+            cd "$FLUTTER_ROOT"
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Get Flutter packages
+        working-directory: upstream/flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.resolve-release.outputs.rust_version }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ needs.resolve-release.outputs.vcpkg_commit_id }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        working-directory: upstream
+        env:
+          VCPKG_BINARY_SOURCES: clear
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install \
+            --triplet x64-windows-static \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "$VCPKG_ROOT/" -name "*.log" | while read -r logfile; do
+              echo "$logfile:"
+              echo "======"
+              tail -n 100 "$logfile" || true
+              echo "======"
+            done
+            exit 1
+          fi
+
+      - name: Build DFS RustDesk Windows Flutter release
+        working-directory: upstream
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          Move-Item -Force ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+          # Download & verify usbmmidd_v2 virtual display driver
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ine '${{ needs.resolve-release.outputs.usbmmidd_sha256 }}') {
+            throw 'usbmmidd_v2.zip: SHA-256 mismatch'
+          }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath . -Force
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -Force
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -Force
+          Move-Item -Force .\usbmmidd_v2 ./rustdesk
+
+          # Download & verify remote printer driver
+          try {
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+
+            $drvHash = (Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256).Hash
+            $adpHash = (Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256).Hash
+            if ($drvHash -ieq '${{ needs.resolve-release.outputs.printer_driver_sha256 }}' -and $adpHash -ieq '${{ needs.resolve-release.outputs.printer_adapter_sha256 }}') {
+              Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath . -Force
+              New-Item -ItemType Directory -Force -Path ./rustdesk/drivers | Out-Null
+              Move-Item -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+              Expand-Archive printer_driver_adapter.zip -DestinationPath . -Force
+              Move-Item -Force .\printer_driver_adapter.dll ./rustdesk
+            } else {
+              Write-Output "::error::Printer driver checksum mismatch (driver=$drvHash adapter=$adpHash)"
+              exit 1
+            }
+          } catch {
+            Write-Host "Skipping optional printer driver due to download error: $_"
+          }
+
+      - name: Run targeted Rust updater & URL validation tests
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          FEATURES="$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)"
+          cargo test --locked --release --lib --features "$FEATURES" -- \
+            update_metadata \
+            update_download_file_ \
+            parses_stable_rustdesk_release_url \
+            rejects_untrusted_release_urls
+
+      - name: Copy compiled Runner.res for portable EXE icon & version info
+        working-directory: upstream
+        shell: bash
+        run: |
+          runner_res="$(find . -name "Runner.res" | head -n 1)"
+          if [ -z "$runner_res" ]; then
+            echo "::error::Runner.res not found after Flutter Windows build"
+            exit 1
+          fi
+          echo "Using Runner.res: $runner_res"
+          cp "$runner_res" ./libs/portable/Runner.res
+
+      - name: Restore WindowInjection.dll
+        uses: actions/download-artifact@v4
+        with:
+          name: topmostwindow-artifacts-x64
+          path: upstream/rustdesk
+
+      - name: Verify built DFSRustDesk.exe version
+        working-directory: upstream
+        run: |
+          $reportedVersion = (& ".\rustdesk\${env:APP_NAME}.exe" --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "${env:APP_NAME}.exe --version exited with $LASTEXITCODE"
+          }
+          if ($reportedVersion -cne $env:VERSION) {
+            throw "${env:APP_NAME}.exe reports version '$reportedVersion', expected '$env:VERSION'"
+          }
+          Write-Host "Verified ${env:APP_NAME}.exe --version = $reportedVersion"
+
+      - name: Optional Authenticode signing of payload binaries
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $targets = @(
+            "upstream\rustdesk\${env:APP_NAME}.exe",
+            "upstream\rustdesk\librustdesk.dll",
+            "upstream\rustdesk\WindowInjection.dll"
+          ) | Where-Object { Test-Path $_ }
+          .\overlay\scripts\sign_windows_files.ps1 -Paths $targets
+
+      - name: Build self-extracting EXE
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/${APP_NAME}.exe"
+          popd
+          mkdir -p ./SignOutput
+          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe"
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x86
+
+      - name: Build Windows MSI installer
+        working-directory: upstream
+        run: |
+          pushd ./res/msi
+          python preprocess.py --arp -d ../../rustdesk --app-name "${env:APP_NAME}" --manufacturer "Digital Forge Systems"
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          if (-not $msi) { throw "Package.msi not found after MSBuild" }
+          Move-Item -Force $msi.FullName "../../SignOutput/${env:ARTIFACT_PREFIX}-${env:VERSION}-x86_64.msi"
+          popd
+
+      - name: Optional Authenticode signing of final EXE & MSI
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          .\overlay\scripts\sign_windows_files.ps1 -Paths @(
+            "upstream\SignOutput\${env:ARTIFACT_PREFIX}-${env:VERSION}-x86_64.exe",
+            "upstream\SignOutput\${env:ARTIFACT_PREFIX}-${env:VERSION}-x86_64.msi"
+          )
+
+      - name: Upload Windows x86_64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dfs-windows-x86_64
+          path: |
+            upstream/SignOutput/${{ env.ARTIFACT_PREFIX }}-${{ env.VERSION }}-x86_64.exe
+            upstream/SignOutput/${{ env.ARTIFACT_PREFIX }}-${{ env.VERSION }}-x86_64.msi
+          if-no-files-found: error
+
+  publish-release:
+    name: Sign update metadata & publish GitHub Release
+    needs: [resolve-release, build-windows-x64]
+    if: needs.resolve-release.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.resolve-release.outputs.version }}
+      TAG_NAME: ${{ needs.resolve-release.outputs.tag_name }}
+      ARTIFACT_PREFIX: dfs-rustdesk
+      PACKAGE_ID: dfs-rustdesk
+    steps:
+      - name: Checkout DFS builder repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Checkout upstream RustDesk source (for update signer & key check)
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.resolve-release.outputs.tag_name }}
+          path: upstream
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply DFS patches (aligns KEY_ID & verifies embedded public key)
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+        run: |
+          python3 overlay/scripts/apply_dfs_patches.py \
+            --upstream-dir upstream \
+            --overlay-dir overlay
+
+      - name: Setup Python & update metadata signer deps
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes \
+            -r upstream/res/update/update_metadata_requirements.txt
+
+      - name: Download Windows x86_64 release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dfs-windows-x86_64
+          path: ./artifacts
+
+      - name: Sign & verify rustdesk-update.json
+        env:
+          RUSTDESK_UPDATE_ED25519_SEED: ${{ secrets.DFS_UPDATE_ED25519_SEED }}
+        run: |
+          set -euo pipefail
+          PUB_KEY_B64="$(python3 -c 'import json; print(json.load(open("overlay/config/update-public-key.json"))["public_key_b64"])')"
+          export RUSTDESK_UPDATE_ED25519_PUBLIC_KEY="$PUB_KEY_B64"
+
+          # Verify the patched src/update_metadata.rs embeds the exact expected Ed25519 public key
+          python upstream/res/update/generate_update_metadata.py check-key \
+            --rust-source upstream/src/update_metadata.rs
+
+          RELEASE_BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          python upstream/res/update/generate_update_metadata.py sign \
+            --artifact windows x86_64 exe "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" \
+            --artifact windows x86_64 msi "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" \
+            --version "$VERSION" \
+            --release-id "$TAG_NAME" \
+            --package-id "$PACKAGE_ID" \
+            --release-base-url "$RELEASE_BASE_URL" \
+            --published-at "$PUBLISHED_AT" \
+            --metadata-out ./rustdesk-update.json \
+            --signature-out ./rustdesk-update.json.sig
+
+          python upstream/res/update/generate_update_metadata.py verify \
+            --metadata ./rustdesk-update.json \
+            --signature ./rustdesk-update.json.sig \
+            --artifact "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" \
+            --artifact "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" \
+            --version "$VERSION" \
+            --release-id "$TAG_NAME" \
+            --package-id "$PACKAGE_ID" \
+            --release-base-url "$RELEASE_BASE_URL"
+
+          (cd ./artifacts && sha256sum "${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" "${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi") > ./SHA256SUMS.txt
+          cat ./SHA256SUMS.txt
+
+      - name: Create or update GitHub Release (binaries first)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          ## DFS RustDesk ${VERSION} (Windows x86_64)
+
+          Custom Digital Forge Systems build based on upstream [rustdesk/rustdesk@${TAG_NAME}](https://github.com/rustdesk/rustdesk/releases/tag/${TAG_NAME}).
+
+          - **Pre-configured** for Digital Forge Systems self-hosted ID/Relay server
+          - **Auto-updates enabled by default** via Ed25519-signed \`rustdesk-update.json\` from this repository
+          - Includes both standalone/installer **EXE** and GPO/Intune **MSI** packages
+
+          ### Silent Installation
+          - EXE: \`${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe --silent-install\`
+          - MSI: \`msiexec /i ${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi /qn\`
+          EOF
+          )
+
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+              "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" \
+              "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" \
+              "./SHA256SUMS.txt"
+          else
+            gh release create "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "DFS RustDesk ${VERSION}" \
+              --notes "$NOTES" \
+              --latest \
+              "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" \
+              "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" \
+              "./SHA256SUMS.txt"
+          fi
+
+      - name: Upload signed update metadata sidecars last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Upload signature first, then rustdesk-update.json last so clients never fetch metadata before assets exist
+          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./rustdesk-update.json.sig
+          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./rustdesk-update.json
+          gh release edit "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --latest --prerelease=false --draft=false

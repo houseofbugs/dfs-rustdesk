@@ -1,0 +1,22 @@
+# Local secrets (NEVER commit!)
+.secrets/
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Build & temporary directories
+upstream/
+build/
+dist/
+out/
+SignOutput/
+*.exe
+*.msi
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.venv/

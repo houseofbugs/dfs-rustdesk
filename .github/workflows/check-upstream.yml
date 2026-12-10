@@ -1,0 +1,15 @@
+name: Check Upstream RustDesk Releases
+
+on:
+  schedule:
+    # Check upstream rustdesk/rustdesk every 6 hours (offset at :17 past the hour)
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-build:
+    uses: ./.github/workflows/build-release.yml
+    secrets: inherit
