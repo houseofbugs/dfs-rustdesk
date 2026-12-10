@@ -313,7 +313,8 @@ jobs:
 
       - name: Install Flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        # Pin v2.12.0 (same as upstream rustdesk/rustdesk) — newer v2 tags fail on Windows without unzip
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
         with:
           channel: "stable"
           flutter-version: ${{ needs.resolve-release.outputs.flutter_version }}
@@ -330,7 +331,8 @@ jobs:
             throw "windows-x64-release.zip SHA-256 mismatch: got $actual"
           }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
-          $engineDest = Join-Path $env:FLUTTER_ROOT "bin\cache\artifacts\engine\windows-x64-release"
+          $flutterDir = Split-Path (Split-Path (Get-Command flutter).Source -Parent) -Parent
+          $engineDest = Join-Path $flutterDir "bin\cache\artifacts\engine\windows-x64-release"
           if (-not (Test-Path $engineDest)) { throw "Flutter engine directory not found: $engineDest" }
           Move-Item -Force windows-x64-release\* $engineDest
 
