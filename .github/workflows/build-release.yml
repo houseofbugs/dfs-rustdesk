@@ -611,6 +611,9 @@ jobs:
             --release-base-url "$RELEASE_BASE_URL"
 
           (cd ./artifacts && sha256sum "${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" "${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi") > ./SHA256SUMS.txt
+          # Also provide unversioned copies for evergreen /releases/latest/download/ permalinks (e.g. ticket portal)
+          cp "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" "./artifacts/${ARTIFACT_PREFIX}-x86_64.exe"
+          cp "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" "./artifacts/${ARTIFACT_PREFIX}-x86_64.msi"
           cat ./SHA256SUMS.txt
 
       - name: Create or update GitHub Release (binaries first)
@@ -627,6 +630,10 @@ jobs:
           - **Auto-updates enabled by default** via Ed25519-signed \`rustdesk-update.json\` from this repository
           - Includes both standalone/installer **EXE** and GPO/Intune **MSI** packages
 
+          ### Evergreen Direct Download Links (Always Latest)
+          - Standalone EXE: \`https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${ARTIFACT_PREFIX}-x86_64.exe\`
+          - MSI Installer: \`https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${ARTIFACT_PREFIX}-x86_64.msi\`
+
           ### Silent Installation
           - EXE: \`${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe --silent-install\`
           - MSI: \`msiexec /i ${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi /qn\`
@@ -637,6 +644,8 @@ jobs:
             gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
               "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" \
               "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" \
+              "./artifacts/${ARTIFACT_PREFIX}-x86_64.exe" \
+              "./artifacts/${ARTIFACT_PREFIX}-x86_64.msi" \
               "./SHA256SUMS.txt"
           else
             gh release create "$TAG_NAME" \
@@ -646,6 +655,8 @@ jobs:
               --latest \
               "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.exe" \
               "./artifacts/${ARTIFACT_PREFIX}-${VERSION}-x86_64.msi" \
+              "./artifacts/${ARTIFACT_PREFIX}-x86_64.exe" \
+              "./artifacts/${ARTIFACT_PREFIX}-x86_64.msi" \
               "./SHA256SUMS.txt"
           fi
 

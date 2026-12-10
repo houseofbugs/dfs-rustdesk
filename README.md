@@ -36,6 +36,15 @@ Trigger **Actions → Build and Publish DFS RustDesk Release → Run workflow**:
 - Leave `upstream_tag` blank to build the latest stable upstream RustDesk release, or enter a specific tag (e.g. `1.5.5`).
 - Check `force_rebuild` if you updated branding/icons and want to republish the same version tag.
 
+## Evergreen Direct Download Links (Always Latest)
+
+Use these permanent URLs on your ticket portal or scripts — they automatically redirect to the latest published release:
+
+- **Standalone EXE (Remote Support / Interactive Installer)**:
+  `https://github.com/houseofbugs/dfs-rustdesk/releases/latest/download/dfs-rustdesk-x86_64.exe`
+- **Windows MSI (GPO / Intune)**:
+  `https://github.com/houseofbugs/dfs-rustdesk/releases/latest/download/dfs-rustdesk-x86_64.msi`
+
 ## Deployment Commands
 
 - **Interactive EXE install**: Double-click `dfs-rustdesk-<version>-x86_64.exe` and click **Install**.
