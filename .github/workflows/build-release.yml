@@ -361,15 +361,25 @@ jobs:
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ needs.resolve-release.outputs.vcpkg_commit_id }}
-          doNotCache: true
+          doNotCache: false
+
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: vcpkg-bin-win-x64-${{ needs.resolve-release.outputs.vcpkg_commit_id }}-${{ hashFiles('upstream/vcpkg.json') }}
+          restore-keys: |
+            vcpkg-bin-win-x64-${{ needs.resolve-release.outputs.vcpkg_commit_id }}-
 
       - name: Install vcpkg dependencies
         working-directory: upstream
         env:
-          VCPKG_BINARY_SOURCES: clear
           VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
         shell: bash
         run: |
+          BINCACHE_DIR="$(cygpath -m "$RUNNER_TEMP")/vcpkg-bincache"
+          mkdir -p "$BINCACHE_DIR"
+          export VCPKG_BINARY_SOURCES="clear;files,${BINCACHE_DIR},readwrite"
           if ! "$VCPKG_ROOT/vcpkg" install \
             --triplet x64-windows-static \
             --x-install-root="$VCPKG_ROOT/installed"; then

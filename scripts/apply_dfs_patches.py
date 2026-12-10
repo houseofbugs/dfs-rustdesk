@@ -40,7 +40,7 @@ def replace_exact(path: Path, old: str, new: str, *, count: int = 1, label: str 
 def replace_regex(
     path: Path,
     pattern: str,
-    repl: str,
+    repl,
     *,
     count: int = 1,
     flags: int = 0,
@@ -53,7 +53,8 @@ def replace_regex(
         fail(
             f"{path}{desc}: expected {count} regex match(es), found {len(matches)} for pattern:\n{pattern}"
         )
-    updated = re.sub(pattern, repl, text, count=count, flags=flags)
+    repl_fn = repl if callable(repl) else (lambda _m, r=repl: r)
+    updated = re.sub(pattern, repl_fn, text, count=count, flags=flags)
     path.write_text(updated, encoding="utf-8", newline="")
 
 
